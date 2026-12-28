@@ -23,7 +23,7 @@ const queueResponses = (responses) => {
 
         const res = new EventEmitter();
         res.statusCode = spec.status || 200;
-        res.headers = spec.location ? { location: spec.location } : {};
+        res.headers = spec.location ? { location: spec.location } : (spec.headers || {});
         res.setEncoding = jest.fn();
         res.resume = jest.fn();
 
@@ -527,5 +527,180 @@ describe("Sleeve Module", () => {
             expect(result.status).toBe("error");
             expect(sleeveCache.set).not.toHaveBeenCalled();
         }, 45000);
+    });
+
+    describe("when MusicBrainz is too busy to answer", () => {
+        const MINUTE = 60 * 1000;
+        const busy = { status: 503, headers: { "x-ratelimit-zone": "global" } };
+        const fullPackage = [
+            { body: { releases: [{ id: "r1", title: "Thriller" }] } },
+            { body: { images: [image(["Back"], "b"), image(["Booklet"], "b1"), image(["Booklet"], "b2"), image(["Booklet"], "b3")] } }
+        ];
+
+        // These cover hours, so the clock is a pretend one. nextTick stays
+        // real because the mocked responses are delivered on it.
+        beforeEach(() => {
+            jest.useFakeTimers({ doNotFake: ["nextTick"] });
+            jest.spyOn(console, "log").mockImplementation(() => {});
+        });
+
+        afterEach(() => {
+            jest.clearAllTimers();
+            jest.useRealTimers();
+            console.log.mockRestore();
+        });
+
+        /** Ask as a screen would, and let the quick retries run out. */
+        const ask = async (artist, album, title) => {
+            const pending = sleeve.getSleeveArt(artist, album, title);
+            await jest.advanceTimersByTimeAsync(40000);
+            return pending;
+        };
+
+        test("logs the reason it was given, not just that it failed", async () => {
+            queueResponses([busy, busy, { status: 503, headers: { "x-ratelimit-zone": "search" } }, { status: 500 }]);
+
+            await ask("Michael Jackson", "Thriller");
+
+            expect(console.warn).toHaveBeenCalledTimes(1);
+            expect(console.warn.mock.calls[0][0]).toContain(
+                "michael-jackson_thriller: MusicBrainz search failed (HTTP 503 global limit x2, HTTP 503 search limit, HTTP 500)"
+            );
+        });
+
+        test("logs the reason when it is sent in the body of a 200", async () => {
+            queueResponses([{ body: { error: "The server is currently busy" } }]);
+
+            await ask("Michael Jackson", "Thriller");
+
+            expect(console.warn.mock.calls[0][0]).toContain("(The server is currently busy x4)");
+        });
+
+        test("does not blame a refusal that a quick retry got past", async () => {
+            queueResponses([busy, fullPackage[0], { status: 500 }]);
+
+            await ask("Michael Jackson", "Thriller");
+
+            expect(console.warn.mock.calls[0][0]).toContain("archive request for r1 failed (HTTP 500 x3)");
+        });
+
+        test("finds the artwork later without being asked again", async () => {
+            queueResponses([busy]);
+            const first = await ask("Michael Jackson", "Thriller");
+            expect(first.status).toBe("error");
+
+            queueResponses(fullPackage);
+            https.get.mockClear();
+            await jest.advanceTimersByTimeAsync(13 * MINUTE);
+            expect(https.get).not.toHaveBeenCalled();
+
+            await jest.advanceTimersByTimeAsync(3 * MINUTE);
+            expect(sleeveCache.set).toHaveBeenCalledWith(
+                "michael-jackson_thriller", expect.objectContaining({ status: "ok", hasBack: true })
+            );
+
+            // Answered, so it is off the list.
+            https.get.mockClear();
+            await jest.advanceTimersByTimeAsync(48 * 60 * MINUTE);
+            expect(https.get).not.toHaveBeenCalled();
+        });
+
+        test("completes a sleeve that was only partly found", async () => {
+            // Shown as "ok" at the time, but not the final answer.
+            queueResponses([
+                { body: { releases: [{ id: "r1", title: "Thriller" }, { id: "r2", title: "Thriller" }] } },
+                { body: { images: [image(["Booklet"], "b1")] } },
+                { status: 500 }
+            ]);
+            const first = await ask("Michael Jackson", "Thriller");
+            expect(first.status).toBe("ok");
+            expect(sleeveCache.set).not.toHaveBeenCalled();
+
+            queueResponses(fullPackage);
+            await jest.advanceTimersByTimeAsync(16 * MINUTE);
+
+            expect(sleeveCache.set).toHaveBeenCalledWith(
+                "michael-jackson_thriller", expect.objectContaining({ status: "ok", hasBack: true })
+            );
+        });
+
+        test("remembers the track, which some albums are found by", async () => {
+            queueResponses([busy]);
+            await ask("George Michael", "The Final", "Careless Whisper");
+
+            queueResponses([{ body: { releases: [] } }, { body: { recordings: [] } }]);
+            https.get.mockClear();
+            await jest.advanceTimersByTimeAsync(16 * MINUTE);
+
+            expect(decodeURIComponent(https.get.mock.calls[1][0])).toContain('recording:"Careless Whisper"');
+        });
+
+        test("gives up in the end, and starts over when the album is played again", async () => {
+            queueResponses([busy]);
+            await ask("Michael Jackson", "Thriller");
+            https.get.mockClear();
+
+            await jest.advanceTimersByTimeAsync(48 * 60 * MINUTE);
+            expect(https.get).toHaveBeenCalledTimes(6 * 4); // six tries, of four requests each
+            expect(console.warn).toHaveBeenLastCalledWith(expect.stringContaining("giving up until it is played again"));
+
+            await ask("Michael Jackson", "Thriller");
+            https.get.mockClear();
+            await jest.advanceTimersByTimeAsync(16 * MINUTE);
+            expect(https.get).toHaveBeenCalledTimes(4);
+        });
+
+        test("holds back while a screen is still asking for itself", async () => {
+            queueResponses([busy]);
+            await ask("Michael Jackson", "Thriller");
+            await jest.advanceTimersByTimeAsync(10 * MINUTE);
+            await ask("Michael Jackson", "Thriller"); // the screen's own retry
+            https.get.mockClear();
+
+            await jest.advanceTimersByTimeAsync(13 * MINUTE);
+            expect(https.get).not.toHaveBeenCalled();
+            await jest.advanceTimersByTimeAsync(3 * MINUTE);
+            expect(https.get).toHaveBeenCalledTimes(4);
+        });
+
+        test("tries waiting albums one at a time, with a gap between", async () => {
+            queueResponses([busy]);
+            await Promise.all([ask("Michael Jackson", "Thriller"), ask("Radiohead", "Kid A")]);
+            await jest.advanceTimersByTimeAsync(MINUTE);
+            https.get.mockClear();
+
+            const seen = [];
+            https.get.mockImplementation(((respond) => (url, ...rest) => {
+                seen.push({ at: Date.now(), album: decodeURIComponent(url).includes("Thriller") ? "Thriller" : "Kid A" });
+                return respond(url, ...rest);
+            })(https.get.getMockImplementation()));
+            await jest.advanceTimersByTimeAsync(18 * MINUTE);
+
+            expect(seen.map((r) => r.album)).toEqual([...Array(4).fill("Thriller"), ...Array(4).fill("Kid A")]);
+            expect(seen[4].at - seen[3].at).toBeGreaterThanOrEqual(MINUTE);
+        });
+
+        test("waits its turn while a screen has a lookup under way", async () => {
+            queueResponses([busy]);
+            await ask("Michael Jackson", "Thriller");
+            await jest.advanceTimersByTimeAsync(14 * MINUTE);
+
+            // The screen's first request is still unanswered when the retry
+            // falls due. Its next one must not have to queue behind the retry.
+            queueResponses(fullPackage);
+            const respond = https.get.getMockImplementation();
+            https.get.mockClear();
+            https.get.mockImplementationOnce((url, options, callback) => {
+                setTimeout(() => respond(url, options, callback), 5 * MINUTE);
+                return { setTimeout: jest.fn(), on: jest.fn() };
+            });
+            sleeve.getSleeveArt("Radiohead", "Kid A");
+            await jest.advanceTimersByTimeAsync(8 * MINUTE);
+
+            const urls = https.get.mock.calls.map((call) => decodeURIComponent(call[0]));
+            expect(urls[0]).toContain("Kid A");
+            expect(urls[1]).toContain("coverartarchive.org/release/r1");
+            expect(urls[2]).toContain("Thriller"); // and then the retry gets its turn
+        });
     });
 });

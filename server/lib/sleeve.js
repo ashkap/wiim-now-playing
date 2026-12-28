@@ -36,6 +36,14 @@ const MB_BACKOFF_MS = 3000;
 const CAA_RETRIES = 2;
 const CAA_BACKOFF_MS = 2000;
 
+// A screen asks again for about ten minutes and then gives up. MusicBrainz can
+// stay too busy to answer for far longer than that, so an album whose lookup
+// failed is also tried again here, less and less often, whether or not it is
+// still playing. The answer is cached, ready for the next time it is.
+const RETRY_MINUTES = [15, 30, 60, 120, 240, 480];
+const RETRY_GAP_MS = 60 * 1000; // at least this long between two of these
+const MAX_WAITING = 50;         // albums; the longest-waiting is dropped first
+
 // The archive redirects its JSON and its images on to archive.org.
 const MAX_REDIRECTS = 4;
 
@@ -103,10 +111,14 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  *     or null when the request failed.
  */
 const fetchJson = (url, timeoutMs = 15000, hops = 0, failures = null) => {
+    let reported = false;
     const fail = (reason) => {
-        if (failures) {
+        // Giving up on a slow request also raises an error on it; only the
+        // first reason is the real one.
+        if (failures && !reported) {
             failures.push(reason);
         }
+        reported = true;
         return null;
     };
     return new Promise((resolve) => {
@@ -145,7 +157,12 @@ const fetchJson = (url, timeoutMs = 15000, hops = 0, failures = null) => {
 
             if (resp.statusCode < 200 || resp.statusCode >= 300) {
                 resp.resume();
-                resolve(fail("HTTP " + resp.statusCode));
+                // MusicBrainz names the limit that refused the request. "global"
+                // is its documented limit across all users, so not this server
+                // asking too often; "search" has been seen too but is not
+                // documented.
+                const zone = resp.headers["x-ratelimit-zone"];
+                resolve(fail("HTTP " + resp.statusCode + (zone ? " " + zone + " limit" : "")));
                 return;
             }
 
@@ -215,25 +232,40 @@ const spacedFetch = async (url, failures = null) => {
 };
 
 /**
+ * Describe why requests failed, counting repeats rather than listing them.
+ * @param {Array<string>} failures
+ * @returns {string} For example "HTTP 503 global limit x3, timed out".
+ */
+const summarise = (failures) => {
+    const counts = new Map();
+    failures.forEach((reason) => counts.set(reason, (counts.get(reason) || 0) + 1));
+    return Array.from(counts, ([reason, n]) => reason + (n > 1 ? " x" + n : "")).join(", ");
+};
+
+/**
  * Queue a MusicBrainz request, spacing it from the previous one.
  * The whole retry loop runs inside one queued task, so a busy MusicBrainz
  * holds every other request back while it recovers rather than being hit by
  * the next one in line.
  * @param {string} path - Path and query below the ws/2 root.
+ * @param {Array<string>} failures - Collects why, if every attempt failed.
  * @returns {Promise<object|null>} The body, or null if every attempt failed.
  */
-const musicBrainz = (path) => {
+const musicBrainz = (path, failures) => {
     return enqueue(async () => {
+        const reasons = [];
         for (let attempt = 0; attempt <= MB_RETRIES; attempt++) {
-            const body = await spacedFetch(MB_HOST + path);
+            const body = await spacedFetch(MB_HOST + path, reasons);
 
-            // MusicBrainz signals throttling with a 200 and an error body,
-            // so an empty result is not by itself evidence of no match.
+            // MusicBrainz signals throttling with a 503, or with a 200 and an
+            // error body, so an empty result is not by itself evidence of no
+            // match.
             if (body && !body.error) {
                 return body;
             }
             if (body && body.error) {
                 log("MusicBrainz busy, backing off:", body.error);
+                reasons.push(String(body.error));
             }
             // A busy MusicBrainz stays busy for longer than the polite
             // interval, so back off hard rather than burning the retries.
@@ -242,6 +274,7 @@ const musicBrainz = (path) => {
                 await sleep(MB_BACKOFF_MS * (attempt + 1));
             }
         }
+        failures.push(...reasons);
         return null;
     });
 };
@@ -253,14 +286,15 @@ const musicBrainz = (path) => {
  * that way. Treating a failed request as an empty release is what had albums
  * with full packages cached as having nothing, for a fortnight at a time.
  * @param {string} mbid
- * @param {Array<string>|null} failures - Collects why attempts failed.
+ * @param {Array<string>} failures - Collects why, if every attempt failed.
  * @returns {Promise<Array<object>|null>} Raw image entries (empty if the
  *     release has none), or null if the archive could not be asked.
  */
-const coverArtFor = (mbid, failures = null) => {
+const coverArtFor = (mbid, failures) => {
     return enqueue(async () => {
+        const reasons = [];
         for (let attempt = 0; attempt <= CAA_RETRIES; attempt++) {
-            const body = await spacedFetch(CAA_HOST + "release/" + encodeURIComponent(mbid), failures);
+            const body = await spacedFetch(CAA_HOST + "release/" + encodeURIComponent(mbid), reasons);
             if (body && body.notFound) {
                 return [];
             }
@@ -271,6 +305,7 @@ const coverArtFor = (mbid, failures = null) => {
                 await sleep(CAA_BACKOFF_MS * (attempt + 1));
             }
         }
+        failures.push(...reasons);
         return null;
     });
 };
@@ -500,13 +535,15 @@ const isAlbum = (release, album) => {
  * title from landing on someone else's record.
  * @param {string} title
  * @param {string} album
+ * @param {Array<string>} failures - Collects why, if the search failed.
  * @returns {Promise<Array<object>|null>} The matching releases, closest
  *     titles first (possibly none), or null if the search failed.
  */
-const releasesForTrack = async (title, album) => {
+const releasesForTrack = async (title, album, failures) => {
     const query = `recording:"${escapeQuery(stripEdition(title))}" AND release:"${escapeQuery(stripEdition(album))}"`;
     const search = await musicBrainz(
-        "recording/?query=" + encodeURIComponent(query) + "&fmt=json&limit=10"
+        "recording/?query=" + encodeURIComponent(query) + "&fmt=json&limit=10",
+        failures
     );
     if (!search) {
         return null;
@@ -538,16 +575,18 @@ const releasesForTrack = async (title, album) => {
  * Only a lookup that asked every question it meant to is allowed to conclude
  * "nothing scanned". If a request fails part-way, the answer is incomplete:
  * it is returned as an error (or as whatever was found so far) and not
- * cached, so the client asks again rather than the album going without its
+ * cached, so it is looked up again rather than the album going without its
  * sleeve for a fortnight.
  *
  * @param {string} artist
  * @param {string} album
  * @param {string} title - The track playing, if known.
  * @param {string} key - Cache key for this album.
+ * @param {object} outcome - Its failed is set if the lookup was incomplete,
+ *     which the status cannot say: a partial result is still "ok" to show.
  * @returns {Promise<object>} Always resolves; status says what was found.
  */
-const lookUp = async (artist, album, title, key) => {
+const lookUp = async (artist, album, title, key, outcome) => {
     const cached = await sleeveCache.get(key);
     if (cached && cached.format === CACHE_FORMAT
         && (cached.status !== "not-found" || cached.missVersion === MISS_VERSION)) {
@@ -575,8 +614,9 @@ const lookUp = async (artist, album, title, key) => {
      * @returns {object}
      */
     const incomplete = (where) => {
+        outcome.failed = true;
         const shown = best ? buildResult(best.release, best.images, key) : null;
-        console.warn("sleeve: " + key + ": " + where + " failed (" + failures.join(", ") + "); "
+        console.warn("sleeve: " + key + ": " + where + " failed (" + summarise(failures) + "); "
             + (shown ? "showing a partial result" : "nothing to show") + ", not cached, will retry");
         return shown || { status: "error", key: key, images: [] };
     };
@@ -587,16 +627,14 @@ const lookUp = async (artist, album, title, key) => {
     let releases = [];
     for (const query of buildQueries(artist, album)) {
         const search = await musicBrainz(
-            "release/?query=" + encodeURIComponent(query) + "&fmt=json&limit=8"
+            "release/?query=" + encodeURIComponent(query) + "&fmt=json&limit=8",
+            failures
         );
         // A null search is a failed request, not an album nobody has heard of.
         // Caching that as a miss would keep the screen empty for a fortnight
         // over one throttled lookup, so it is returned uncached and retried.
         if (!search) {
-            failures.push("no answer from MusicBrainz");
-            log("Lookup failed (no answer from MusicBrainz) for", key);
-            console.warn("sleeve: " + key + ": MusicBrainz search failed; not cached, will retry");
-            return { status: "error", key: key, images: [] };
+            return incomplete("MusicBrainz search");
         }
         releases = Array.isArray(search.releases) ? search.releases : [];
         log("Search returned", releases.length, "releases for", key, "via", query);
@@ -608,9 +646,8 @@ const lookUp = async (artist, album, title, key) => {
     // Nothing under this artist: the album may be credited to someone else,
     // so look for it through the track instead.
     if (!releases.length && title) {
-        const byTrack = await releasesForTrack(title, album);
+        const byTrack = await releasesForTrack(title, album, failures);
         if (byTrack === null) {
-            failures.push("no answer from MusicBrainz");
             return incomplete("searching by track");
         }
         releases = byTrack;
@@ -682,11 +719,11 @@ const lookUp = async (artist, album, title, key) => {
             break;
         }
         const group = await musicBrainz(
-            "release?release-group=" + encodeURIComponent(groupId) + "&fmt=json&limit=25"
+            "release?release-group=" + encodeURIComponent(groupId) + "&fmt=json&limit=25",
+            failures
         );
         // Not knowing a group's pressings is not the same as it having none.
         if (!group) {
-            failures.push("no answer from MusicBrainz");
             return incomplete("listing the pressings of " + groupId);
         }
         const siblings = Array.isArray(group.releases) ? group.releases : [];
@@ -731,9 +768,88 @@ const lookUp = async (artist, album, title, key) => {
 // sending its own round of requests.
 const inFlight = new Map();
 
+// Albums whose lookup failed, by key, waiting to be tried again. Kept in
+// memory only: after a restart an album waits until it is next played.
+const waiting = new Map();
+let retryTimer = null;
+let retrying = false;
+
+/**
+ * Set the timer for whichever waiting album is due first.
+ * @returns {undefined}
+ */
+const scheduleRetry = () => {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+    if (retrying || !waiting.size) {
+        return;
+    }
+    const due = Math.min(...Array.from(waiting.values(), (entry) => entry.dueAt));
+    retryTimer = setTimeout(retryNext, Math.max(due - Date.now(), RETRY_GAP_MS));
+    retryTimer.unref(); // never the reason the process stays alive
+};
+
+/**
+ * Try the waiting album that is due, one at a time.
+ * @returns {Promise<undefined>}
+ */
+const retryNext = async () => {
+    const [entry] = Array.from(waiting.values()).sort((a, b) => a.dueAt - b.dueAt);
+    // A screen is waiting on a lookup of its own, and they share one queue.
+    if (!entry || inFlight.size || entry.dueAt > Date.now()) {
+        scheduleRetry();
+        return;
+    }
+
+    retrying = true;
+    entry.tries++;
+    log("Trying again for", entry.artist, "-", entry.album, "try", entry.tries);
+    try {
+        await getSleeveArt(entry.artist, entry.album, entry.title);
+    } catch (err) {
+        log("Retry failed:", err.message);
+    }
+    retrying = false;
+    scheduleRetry();
+};
+
+/**
+ * Put an album whose lookup failed on the waiting list, or back on it.
+ * Each failure pushes the next try back, so this stays out of the way while
+ * a screen is still asking for itself.
+ * @param {string} artist
+ * @param {string} album
+ * @param {string} title
+ * @param {string} key
+ * @returns {undefined}
+ */
+const retryLater = (artist, album, title, key) => {
+    const before = waiting.get(key);
+    const tries = before ? before.tries : 0;
+    waiting.delete(key); // so that it goes back on at the end
+
+    if (tries >= RETRY_MINUTES.length) {
+        console.warn("sleeve: " + key + ": still failing after " + tries
+            + " background retries; giving up until it is played again");
+        return;
+    }
+
+    waiting.set(key, {
+        artist: artist,
+        album: album,
+        title: title || (before ? before.title : ""),
+        tries: tries,
+        dueAt: Date.now() + RETRY_MINUTES[tries] * 60 * 1000
+    });
+    if (waiting.size > MAX_WAITING) {
+        waiting.delete(waiting.keys().next().value);
+    }
+    scheduleRetry();
+};
+
 /**
  * Find scans of the physical package for an album, sharing a lookup already
- * under way for the same one.
+ * under way for the same one. One that fails is tried again later.
  * @param {string} artist
  * @param {string} album
  * @param {string} [title] - The track playing; finds the album when it is
@@ -750,7 +866,16 @@ const getSleeveArt = async (artist, album, title = "") => {
         return inFlight.get(key);
     }
 
-    const pending = lookUp(artist, album, title, key).finally(() => {
+    const outcome = { failed: false };
+    const pending = lookUp(artist, album, title, key, outcome).then((result) => {
+        if (outcome.failed) {
+            retryLater(artist, album, title, key);
+        }
+        else if (waiting.delete(key)) {
+            console.log("sleeve: " + key + ": answered after failing earlier (" + result.status + ")");
+        }
+        return result;
+    }).finally(() => {
         inFlight.delete(key);
     });
     inFlight.set(key, pending);
