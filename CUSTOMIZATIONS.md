@@ -2,7 +2,7 @@
 
 This is a personal fork of [cvdlinden/wiim-now-playing](https://github.com/cvdlinden/wiim-now-playing), tuned for a 1080p screen in a listening room that is driven by a Raspberry Pi 3B in kiosk mode, next to a WiiM Ultra.
 
-All of the work lives on the [`custom-layout`](https://github.com/ashkap/wiim-now-playing/tree/custom-layout) branch. It tracks upstream releases (currently merged up to **v1.9.11**) and adds:
+All of the work lives on the [`custom-layout`](https://github.com/ashkap/wiim-now-playing/tree/custom-layout) branch. It tracks upstream releases (currently merged up to **v1.9.16**) and adds:
 
 - **Two new display modes:** [Art mode](#art-mode) and [Sleeve mode](#sleeve-mode), on top of the restyled controller and TV mode
 - **Source photos for Line In and Optical**, so inputs without metadata still look intentional
@@ -159,4 +159,4 @@ git fetch origin --tags
 git merge v1.x.y   # on custom-layout
 ```
 
-Then rebuild the client (`npm run client-build`) so `server/public` picks up both sets of changes.
+Then rebuild the client (`npm run client:build`) so `server/public` picks up both sets of changes.

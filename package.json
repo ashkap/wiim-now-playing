@@ -1,33 +1,36 @@
 {
   "name": "wiim-now-playing",
-  "version": "1.9.11",
+  "version": "1.9.16",
   "description": "Show what the Wiim device is currently playing on a separate screen.",
   "main": "server/index.js",
   "scripts": {
     "start": "nodemon",
-    "client-dev": "cd client && npm run start",
-    "client-build": "cd client && npm run build",
-    "test": "jest",
+    "client:dev": "npm --prefix client run start",
+    "client:build": "npm --prefix client run build",
     "docs:dev": "vitepress dev docs",
     "docs:build": "vitepress build docs",
-    "docs:preview": "vitepress preview docs"
+    "docs:preview": "vitepress preview docs",
+    "npm:install": "echo Installing main project... && npm install && echo Installing client... && npm --prefix client install && echo Installing _extras... && npm --prefix _extras install",
+    "npm:update": "echo Updating main project... && npm update --save && echo Updating client... && npm --prefix client update --save && echo Updating _extras... && npm --prefix _extras update --save",
+    "npm:audit": "(echo Auditing main project... && npm audit || exit 0) && (echo Auditing client... && npm --prefix client audit || exit 0) && (echo Auditing _extras... && npm --prefix _extras audit || exit 0)",
+    "test": "jest"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "dependencies": {
     "debug": "^4.4.3",
-    "express": "^5.2.1",
-    "express-rate-limit": "^8.6.2",
-    "node-ssdp": "^4.0.1",
-    "socket.io": "^4.8.3",
-    "unstorage": "^1.17.5",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
+    "node-ssdp": "^6.0.0",
+    "socket.io": "^4.8.4",
+    "unstorage": "^1.17.6",
     "upnp-device-client": "^1.0.2",
     "xml2js": "^0.6.2"
   },
   "devDependencies": {
-    "jest": "^30.4.2",
-    "mermaid": "^11.16.1",
+    "jest": "^30.5.2",
+    "mermaid": "^11.17.2",
     "nodemon": "^3.1.14",
     "vitepress": "^1.6.4",
     "vitepress-plugin-mermaid": "^2.0.17",
@@ -35,13 +38,24 @@
   },
   "overrides": {
     "vite": "^6.4.3",
-    "dompurify": "^3.4.12",
-    "esbuild": "^0.25.0"
+    "esbuild": "^0.25.0",
+    "katex": "^0.18.2",
+    "minimatch": "^11.0.8",
+    "glob": "^14.0.6"
   },
   "nodemonConfig": {
     "ignore": [
       "server/*.json",
       "client/**"
     ]
+  },
+  "_comments": {
+    "overrides": {
+      "vite": "Security fix for VitePress",
+      "esbuild": "Security fix (GHSA-67mh-4wv8-2f99) for VitePress",
+      "katex": "Security fix for Mermaid v11 (locked until vitepress-plugin-mermaid supports v13)",
+      "minimatch": "Security fix for Jest",
+      "glob": "Security fix for Jest"
+    }
   }
 }
